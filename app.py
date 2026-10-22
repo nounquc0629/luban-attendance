@@ -52,6 +52,16 @@ def init_db():
     c.execute('''ALTER TABLE records ADD COLUMN IF NOT EXISTS is_late BOOLEAN DEFAULT FALSE''')
     c.execute('''ALTER TABLE records ADD COLUMN IF NOT EXISTS note VARCHAR(255)''')
 
+    # 自動修正歷史舊資料：凡是上班打卡時間大於 12:00:00 的一律補上遲到標記與備註
+    c.execute('''
+        UPDATE records 
+        SET is_late = TRUE, 
+            note = CONCAT('遲到 ', CAST(FLOOR(EXTRACT(EPOCH FROM (timestamp::time - '12:00:00'::time)) / 60) AS INT), ' 分鐘')
+        WHERE action = '上班' 
+          AND timestamp::time > '12:00:00'::time 
+          AND (is_late IS FALSE OR is_late IS NULL)
+    ''')
+
     conn.commit()
     c.close()
     conn.close()
@@ -257,7 +267,7 @@ ADMIN_TEMPLATE = """
     <title>魯班手機維修 - 老闆管理後台</title>
     <style>
         body { font-family: '微軟正黑體', sans-serif; padding: 20px; background-color: #f8f9fa; }
-        .container { max-width: 1200px; margin: auto; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
+        .container { max-width: 1250px; margin: auto; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
         h2, h3 { color: #333; }
         input, button, select { padding: 10px; margin: 5px 0; border-radius: 5px; border: 1px solid #ccc; font-size: 15px; }
         button { background-color: #28a745; color: white; border: none; cursor: pointer; font-weight: bold; }
@@ -342,7 +352,6 @@ ADMIN_TEMPLATE = """
                                     </span>
                                 </div>
                                 <div style="display:flex; gap:6px;">
-                                    <!-- 在職狀態切換 (軟刪除/復職) -->
                                     <form action="/admin/employee/toggle_status" method="POST" style="margin:0;">
                                         <input type="hidden" name="emp_name" value="{{ emp[0] }}">
                                         {% if emp[4] %}
@@ -360,7 +369,7 @@ ADMIN_TEMPLATE = """
                 </ul>
             </div>
 
-            <!-- 月份結算報表 (含列印月曆按鈕) -->
+            <!-- 月份結算報表 (含遲到天數統計與列印月曆按鈕) -->
             <div class="section">
                 <h3>📊 {{ selected_month }} 月份出勤與排休結算</h3>
                 <table>
@@ -368,6 +377,7 @@ ADMIN_TEMPLATE = """
                         <th>員工姓名</th>
                         <th>結算月份</th>
                         <th>實際上班</th>
+                        <th>遲到天數</th>
                         <th>排休天數</th>
                         <th>曠工天數</th>
                         <th>各假別統計</th>
@@ -378,6 +388,14 @@ ADMIN_TEMPLATE = """
                         <td><strong>{{ stat.name }}</strong></td>
                         <td>{{ selected_month }}</td>
                         <td><span style="color: #28a745; font-weight: bold; font-size: 15px;">{{ stat.work_days }} 天</span></td>
+                        <td>
+                            {% if stat.late_days > 0 %}
+                                <span style="color: #dc3545; font-weight: bold; font-size: 15px;">{{ stat.late_days }} 次</span>
+                                <div style="font-size: 11px; color: #dc3545; margin-top: 4px;">({{ stat.late_dates | join(', ') }})</div>
+                            {% else %}
+                                <span style="color: #28a745; font-weight: bold;">0 次</span>
+                            {% endif %}
+                        </td>
                         <td><span style="color: #17a2b8; font-weight: bold; font-size: 15px;">{{ stat.off_days }} 天</span></td>
                         <td>
                             {% if stat.absent_days > 0 %}
@@ -730,8 +748,11 @@ MONTH_CALENDAR_TEMPLATE = """
                             {% endif %}
                             
                             {% if day.clock_in %}
-                                <div class="log-item tag-work">上: {{ day.clock_in }}
-                                    {% if day.is_late %}<span class="tag-late">(遲)</span>{% endif %}
+                                <div class="log-item {% if day.is_late %}tag-late{% else %}tag-work{% endif %}">
+                                    上: {{ day.clock_in }}
+                                    {% if day.is_late %}
+                                        <span>(遲{% if day.late_min %} {{ day.late_min }}分{% endif %})</span>
+                                    {% endif %}
                                 </div>
                             {% endif %}
                             
@@ -748,9 +769,9 @@ MONTH_CALENDAR_TEMPLATE = """
 
     <div class="summary">
         <div><b>本月出勤合計：</b> 實際上班 {{ stats.work_days }} 天</div>
+        <div><b>遲到次數：</b> <span style="color:#dc3545; font-weight:bold; font-size: 14px;">{{ stats.late_count }}</span> 次</div>
         <div><b>排休：</b> {{ stats.off_days }} 天</div>
         <div><b>請假：</b> {{ stats.leave_days }} 天</div>
-        <div><b>遲到次數：</b> <span style="color:#dc3545; font-weight:bold;">{{ stats.late_count }}</span> 次</div>
         <div style="margin-left: auto;"><b>員工簽名：____________________</b></div>
     </div>
 
@@ -791,7 +812,7 @@ def index():
                 is_late = True
                 diff_sec = (datetime.datetime.combine(now.date(), now.time()) - 
                             datetime.datetime.combine(now.date(), start_work_time)).total_seconds()
-                diff_min = int(diff_sec // 60)
+                diff_min = max(1, int(diff_sec // 60))
                 note = f"遲到 {diff_min} 分鐘"
 
         if emp_name and action:
@@ -878,6 +899,7 @@ def admin():
     monthly_stats = []
     for emp in raw_employees:
         name = emp[0]
+        # 實際上班天數
         c.execute("""
             SELECT COUNT(DISTINCT DATE(timestamp)) 
             FROM records 
@@ -885,6 +907,21 @@ def admin():
         """, (name, start_datetime, end_datetime))
         work_days = c.fetchone()[0] or 0
 
+        # 遲到統計 (只要當天上班打卡時間 > 12:00:00 即算遲到)
+        c.execute("""
+            SELECT DISTINCT DATE(timestamp), note
+            FROM records 
+            WHERE emp_name = %s 
+              AND action = '上班' 
+              AND (is_late = TRUE OR timestamp::time > '12:00:00'::time)
+              AND timestamp BETWEEN %s AND %s
+            ORDER BY DATE(timestamp) ASC
+        """, (name, start_datetime, end_datetime))
+        late_rows = c.fetchall()
+        late_days = len(late_rows)
+        late_dates = [r[0].strftime('%m-%d') for r in late_rows]
+
+        # 排休天數
         c.execute("""
             SELECT off_date FROM schedules 
             WHERE emp_name = %s AND off_date BETWEEN %s AND %s
@@ -893,6 +930,7 @@ def admin():
         off_days = len(off_records)
         off_dates = {sch[0] for sch in off_records}
 
+        # 請假統計
         c.execute("""
             SELECT leave_code, COUNT(DISTINCT DATE(timestamp)) 
             FROM records 
@@ -901,6 +939,7 @@ def admin():
         """, (name, start_datetime, end_datetime))
         leave_counts = {row[0]: row[1] for row in c.fetchall()}
 
+        # 曠工統計
         limit_date = min(today_dt.date(), end_date)
         absent_dates = []
         if limit_date >= start_date:
@@ -920,6 +959,8 @@ def admin():
         monthly_stats.append({
             'name': name,
             'work_days': work_days,
+            'late_days': late_days,
+            'late_dates': late_dates,
             'off_days': off_days,
             'absent_days': len(absent_dates),
             'absent_dates': absent_dates,
@@ -978,7 +1019,7 @@ def add_employee():
         conn.close()
     return redirect(request.referrer or url_for('admin'))
 
-# 員工在職狀態切換 (設為離職 / 恢復在職) - 歷史紀錄完整保留
+# 員工在職狀態切換 (設為離職 / 恢復在職)
 @app.route('/admin/employee/toggle_status', methods=['POST'])
 def toggle_employee_status():
     if not session.get('admin_logged_in'):
@@ -1061,7 +1102,7 @@ def edit_record():
                     is_late = True
                     diff_sec = (datetime.datetime.combine(new_timestamp.date(), new_timestamp.time()) - 
                                 datetime.datetime.combine(new_timestamp.date(), start_work_time)).total_seconds()
-                    diff_min = int(diff_sec // 60)
+                    diff_min = max(1, int(diff_sec // 60))
                     note = f"遲到 {diff_min} 分鐘"
 
             conn = get_db_connection()
@@ -1101,9 +1142,9 @@ def export_calendar_pdf():
               (emp_name, start_date, end_date))
     off_dates = {row[0] for row in c.fetchall()}
 
-    # 2. 抓取當月打卡記錄
+    # 2. 抓取當月打卡記錄 (包含 is_late 與 note)
     c.execute("""
-        SELECT action, leave_code, timestamp, is_late 
+        SELECT action, leave_code, timestamp, is_late, note 
         FROM records 
         WHERE emp_name = %s AND timestamp BETWEEN %s AND %s 
         ORDER BY timestamp ASC
@@ -1114,16 +1155,22 @@ def export_calendar_pdf():
 
     daily_data = {}
     late_count = 0
-    for action, leave_code, dt, is_late in raw_records:
+    start_work_time = datetime.time(12, 0, 0)
+
+    for action, leave_code, dt, is_late_db, note in raw_records:
         d = dt.date()
         if d not in daily_data:
-            daily_data[d] = {'in': None, 'out': None, 'leave': None, 'is_late': False}
+            daily_data[d] = {'in': None, 'out': None, 'leave': None, 'is_late': False, 'late_min': 0}
 
         if action == '上班':
             if not daily_data[d]['in']:
                 daily_data[d]['in'] = dt.strftime('%H:%M')
-                if is_late or dt.time() > datetime.time(12, 0, 0):
+                # 雙重判定：資料庫標記為遲到，或時間實際超過 12:00:00
+                if is_late_db or dt.time() > start_work_time:
                     daily_data[d]['is_late'] = True
+                    diff_sec = (datetime.datetime.combine(dt.date(), dt.time()) - 
+                                datetime.datetime.combine(dt.date(), start_work_time)).total_seconds()
+                    daily_data[d]['late_min'] = max(1, int(diff_sec // 60))
                     late_count += 1
         elif action == '下班':
             daily_data[d]['out'] = dt.strftime('%H:%M')
@@ -1152,6 +1199,7 @@ def export_calendar_pdf():
                 clock_out = d_info.get('out')
                 leave_code = d_info.get('leave')
                 is_late = d_info.get('is_late', False)
+                late_min = d_info.get('late_min', 0)
 
                 if clock_in:
                     work_days_count += 1
@@ -1164,15 +1212,16 @@ def export_calendar_pdf():
                     'clock_in': clock_in,
                     'clock_out': clock_out,
                     'leave_code': leave_code,
-                    'is_late': is_late
+                    'is_late': is_late,
+                    'late_min': late_min
                 })
         calendar_weeks.append(week_data)
 
     stats = {
         'work_days': work_days_count,
+        'late_count': late_count,
         'off_days': len(off_dates),
-        'leave_days': leave_days_count,
-        'late_count': late_count
+        'leave_days': leave_days_count
     }
 
     return render_template_string(
