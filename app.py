@@ -31,19 +31,26 @@ def init_db():
                   action VARCHAR(50),
                   leave_code VARCHAR(50),
                   timestamp TIMESTAMP,
-                  ip_address VARCHAR(50))''')
+                  ip_address VARCHAR(50),
+                  is_late BOOLEAN DEFAULT FALSE,
+                  note VARCHAR(255))''')
 
     c.execute('''CREATE TABLE IF NOT EXISTS employees
                  (id SERIAL PRIMARY KEY,
                   name VARCHAR(100),
-                  hire_date DATE)''')
+                  hire_date DATE,
+                  is_active BOOLEAN DEFAULT TRUE)''')
 
     c.execute('''CREATE TABLE IF NOT EXISTS schedules
                  (id SERIAL PRIMARY KEY,
                   emp_name VARCHAR(100),
                   off_date DATE)''')
 
+    # 平滑遷移新增欄位
     c.execute('''ALTER TABLE employees ADD COLUMN IF NOT EXISTS hire_date DATE''')
+    c.execute('''ALTER TABLE employees ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE''')
+    c.execute('''ALTER TABLE records ADD COLUMN IF NOT EXISTS is_late BOOLEAN DEFAULT FALSE''')
+    c.execute('''ALTER TABLE records ADD COLUMN IF NOT EXISTS note VARCHAR(255)''')
 
     conn.commit()
     c.close()
@@ -256,6 +263,7 @@ ADMIN_TEMPLATE = """
         button { background-color: #28a745; color: white; border: none; cursor: pointer; font-weight: bold; }
         button.danger { background-color: #dc3545; }
         button.edit-btn { background-color: #ffc107; color: #212529; }
+        button.secondary { background-color: #6c757d; }
         table { width: 100%; border-collapse: collapse; margin-top: 15px; }
         th, td { border: 1px solid #dee2e6; padding: 10px; text-align: center; font-size: 13px; }
         th { background-color: #007bff; color: white; }
@@ -269,7 +277,6 @@ ADMIN_TEMPLATE = """
         .status-tag { display: inline-block; padding: 4px 10px; border-radius: 4px; font-size: 0.9em; font-weight: bold; margin-bottom: 15px; background-color: #e9ecef; }
         .month-selector { background: #e8f4fd; padding: 15px; border-radius: 8px; margin-bottom: 20px; display: flex; align-items: center; gap: 15px; }
 
-        /* 修改打卡彈跳視窗 Modal */
         .modal { display: none; position: fixed; z-index: 999; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.5); }
         .modal-content { background-color: #fff; margin: 10% auto; padding: 25px; border-radius: 8px; width: 90%; max-width: 450px; text-align: left; box-shadow: 0 4px 15px rgba(0,0,0,0.2); }
         .modal-header { font-size: 18px; font-weight: bold; margin-bottom: 15px; border-bottom: 1px solid #ddd; padding-bottom: 10px; }
@@ -306,7 +313,7 @@ ADMIN_TEMPLATE = """
                 <span style="font-size: 13px; color: #666;">（目前僅顯示 <b>{{ selected_month }}</b> 月份的結算報表、排休與打卡紀錄）</span>
             </div>
 
-            <!-- 員工名單與特休 -->
+            <!-- 員工名單與在職狀態管理 -->
             <div class="section">
                 <h3>👥 員工名單與法定特休額度</h3>
                 <form method="POST" action="/admin/employee">
@@ -321,18 +328,30 @@ ADMIN_TEMPLATE = """
                 <ul style="margin-top: 15px;">
                     {% if employees %}
                         {% for emp in employees %}
-                            <li>
+                            <li style="{% if not emp[4] %}background:#fde8e8; opacity: 0.85;{% endif %}">
                                 <div>
                                     <strong style="font-size: 16px;">{{ emp[0] }}</strong> 
+                                    {% if emp[4] %}
+                                        <span style="background:#28a745; color:white; font-size:11px; padding:2px 6px; border-radius:4px; margin-left:6px;">在職</span>
+                                    {% else %}
+                                        <span style="background:#dc3545; color:white; font-size:11px; padding:2px 6px; border-radius:4px; margin-left:6px;">已離職</span>
+                                    {% endif %}
                                     <span style="color: #666; font-size: 13px; margin-left: 15px;">(到職日: {{ emp[1] if emp[1] else '未設定' }})</span>
                                     <span style="color: #007bff; font-size: 13px; margin-left: 15px; font-weight: bold;">
-                                        法定特休總天數: {{ emp[2] }} 天 | 累計已休: {{ emp[3] }} 天 | 剩餘: {{ emp[2] - emp[3] }} 天
+                                        法定特休: {{ emp[2] }} 天 | 累計已休: {{ emp[3] }} 天 | 剩餘: {{ emp[2] - emp[3] }} 天
                                     </span>
                                 </div>
-                                <form action="/admin/employee/delete" method="POST" style="margin:0;">
-                                    <input type="hidden" name="emp_name" value="{{ emp[0] }}">
-                                    <button type="submit" class="danger" style="padding:4px 10px; font-size:12px; margin:0; width:auto;" onclick="return confirm('確定要刪除員工 {{ emp[0] }} 嗎？');">刪除</button>
-                                </form>
+                                <div style="display:flex; gap:6px;">
+                                    <!-- 在職狀態切換 (軟刪除/復職) -->
+                                    <form action="/admin/employee/toggle_status" method="POST" style="margin:0;">
+                                        <input type="hidden" name="emp_name" value="{{ emp[0] }}">
+                                        {% if emp[4] %}
+                                            <button type="submit" class="secondary" style="padding:4px 10px; font-size:12px; margin:0; width:auto;" onclick="return confirm('確定將員工 {{ emp[0] }} 設為離職嗎？（離職後首頁打卡名單將不再顯示）');">設為離職</button>
+                                        {% else %}
+                                            <button type="submit" style="background-color:#17a2b8; padding:4px 10px; font-size:12px; margin:0; width:auto;" onclick="return confirm('確定恢復員工 {{ emp[0] }} 在職狀態嗎？');">恢復在職</button>
+                                        {% endif %}
+                                    </form>
+                                </div>
                             </li>
                         {% endfor %}
                     {% else %}
@@ -341,7 +360,7 @@ ADMIN_TEMPLATE = """
                 </ul>
             </div>
 
-            <!-- 月份結算報表 -->
+            <!-- 月份結算報表 (含列印月曆按鈕) -->
             <div class="section">
                 <h3>📊 {{ selected_month }} 月份出勤與排休結算</h3>
                 <table>
@@ -351,7 +370,8 @@ ADMIN_TEMPLATE = """
                         <th>實際上班</th>
                         <th>排休天數</th>
                         <th>曠工天數</th>
-                        <th>各假別統計 (特/病/事/婚/喪/陪/產/其他)</th>
+                        <th>各假別統計</th>
+                        <th>月曆匯出</th>
                     </tr>
                     {% for stat in monthly_stats %}
                     <tr>
@@ -368,14 +388,21 @@ ADMIN_TEMPLATE = """
                             {% endif %}
                         </td>
                         <td style="text-align: left; padding-left: 15px;">
-                            特休: <span style="color: #d9534f; font-weight: bold;">{{ stat.leaves.get('特', 0) }}</span> 天 | 
-                            病假: {{ stat.leaves.get('病', 0) }} 天 | 
-                            事假: {{ stat.leaves.get('事', 0) }} 天 | 
-                            婚假: {{ stat.leaves.get('婚', 0) }} 天 | 
-                            喪假: {{ stat.leaves.get('喪', 0) }} 天 | 
-                            陪產: {{ stat.leaves.get('陪', 0) }} 天 | 
-                            產假: {{ stat.leaves.get('產', 0) }} 天 | 
-                            其他: {{ stat.leaves.get('其他', 0) }} 天
+                            特休: <span style="color: #d9534f; font-weight: bold;">{{ stat.leaves.get('特', 0) }}</span> | 
+                            病假: {{ stat.leaves.get('病', 0) }} | 
+                            事假: {{ stat.leaves.get('事', 0) }} | 
+                            婚假: {{ stat.leaves.get('婚', 0) }} | 
+                            喪假: {{ stat.leaves.get('喪', 0) }} | 
+                            陪產: {{ stat.leaves.get('陪', 0) }} | 
+                            產假: {{ stat.leaves.get('產', 0) }} | 
+                            其他: {{ stat.leaves.get('其他', 0) }}
+                        </td>
+                        <td>
+                            <a href="/admin/calendar_pdf?emp_name={{ stat.name }}&month={{ selected_month }}" 
+                               target="_blank" 
+                               style="background-color: #007bff; color: white; padding: 6px 12px; border-radius: 4px; text-decoration: none; font-size: 12px; font-weight: bold; display: inline-block;">
+                               🖨️ 印出勤月曆
+                            </a>
                         </td>
                     </tr>
                     {% endfor %}
@@ -389,7 +416,9 @@ ADMIN_TEMPLATE = """
                     <select name="emp_name" required style="flex: 1; margin: 0; min-width: 150px;">
                         <option value="" disabled selected>-- 選擇排休員工 --</option>
                         {% for emp in employees %}
-                            <option value="{{ emp[0] }}">{{ emp[0] }}</option>
+                            {% if emp[4] %}
+                                <option value="{{ emp[0] }}">{{ emp[0] }}</option>
+                            {% endif %}
                         {% endfor %}
                     </select>
                     <input type="date" name="off_date" required style="margin: 0;">
@@ -422,7 +451,7 @@ ADMIN_TEMPLATE = """
                 </table>
             </div>
 
-            <!-- 打卡與請假明細紀錄表格 (含修改按鈕) -->
+            <!-- 打卡與請假明細紀錄表格 -->
             <div class="section">
                 <h3>📋 {{ selected_month }} 月打卡與請假明細紀錄</h3>
                 <table>
@@ -432,6 +461,7 @@ ADMIN_TEMPLATE = """
                         <th>狀態</th>
                         <th>請假代號</th>
                         <th>打卡時間 (台灣時間)</th>
+                        <th>遲到備註</th>
                         <th>IP 位址</th>
                         <th>操作</th>
                     </tr>
@@ -450,15 +480,19 @@ ADMIN_TEMPLATE = """
                         </td>
                         <td>{{ rec[3] if rec[3] else '-' }}</td>
                         <td>{{ rec[4].strftime('%Y-%m-%d %H:%M:%S') }}</td>
+                        <td>
+                            {% if rec[6] %}
+                                <span style="color:#dc3545; font-weight:bold;">{{ rec[7] or '遲到' }}</span>
+                            {% else %}
+                                <span style="color:#28a745;">準時</span>
+                            {% endif %}
+                        </td>
                         <td>{{ rec[5] }}</td>
                         <td>
-                            <!-- 修改按鈕 -->
                             <button type="button" class="edit-btn" style="padding:4px 8px; font-size:12px; margin:0 2px; width:auto;"
                                     onclick="openEditModal('{{ rec[0] }}', '{{ rec[1] }}', '{{ rec[2] }}', '{{ rec[3] or '' }}', '{{ rec[4].strftime('%Y-%m-%dT%H:%M') }}')">
                                 修改
                             </button>
-                            
-                            <!-- 刪除按鈕 -->
                             <form action="/admin/record/delete" method="POST" style="display:inline; margin:0;">
                                 <input type="hidden" name="record_id" value="{{ rec[0] }}">
                                 <button type="submit" class="danger" style="padding:4px 8px; font-size:12px; margin:0 2px; width:auto;" onclick="return confirm('確定要刪除此筆打卡紀錄嗎？');">刪除</button>
@@ -468,20 +502,19 @@ ADMIN_TEMPLATE = """
                     {% endfor %}
                     {% if not records %}
                     <tr>
-                        <td colspan="7" style="color: #888;">此月份尚無任何打卡紀錄。</td>
+                        <td colspan="8" style="color: #888;">此月份尚無任何打卡紀錄。</td>
                     </tr>
                     {% endif %}
                 </table>
             </div>
 
-            <!-- 修改打卡彈跳視窗 (Modal) -->
+            <!-- 修改彈跳視窗 -->
             <div id="editModal" class="modal">
                 <div class="modal-content">
                     <div class="modal-header">✏️ 修改打卡 / 請假紀錄</div>
                     <form method="POST" action="/admin/record/edit">
                         <div class="modal-body">
                             <input type="hidden" name="record_id" id="modal-record-id">
-                            
                             <label>員工姓名：</label>
                             <input type="text" id="modal-emp-name" readonly style="background-color: #eee;">
 
@@ -511,7 +544,7 @@ ADMIN_TEMPLATE = """
                             <input type="datetime-local" name="timestamp" id="modal-timestamp" required>
                         </div>
                         <div class="modal-footer">
-                            <button type="button" style="background-color: #6c757d; margin:0 5px;" onclick="closeEditModal()">取消</button>
+                            <button type="button" class="secondary" style="margin:0 5px;" onclick="closeEditModal()">取消</button>
                             <button type="submit" style="background-color: #28a745; margin:0 5px;">儲存修改</button>
                         </div>
                     </form>
@@ -525,15 +558,12 @@ ADMIN_TEMPLATE = """
                     document.getElementById('modal-action').value = action;
                     document.getElementById('modal-leave-code').value = leaveCode;
                     document.getElementById('modal-timestamp').value = timestampStr;
-                    
                     toggleLeaveField();
                     document.getElementById('editModal').style.display = 'block';
                 }
-
                 function closeEditModal() {
                     document.getElementById('editModal').style.display = 'none';
                 }
-
                 function toggleLeaveField() {
                     const action = document.getElementById('modal-action').value;
                     const leaveGroup = document.getElementById('modal-leave-group');
@@ -544,16 +574,186 @@ ADMIN_TEMPLATE = """
                         document.getElementById('modal-leave-code').value = '';
                     }
                 }
-
                 window.onclick = function(event) {
                     const modal = document.getElementById('editModal');
-                    if (event.target == modal) {
-                        closeEditModal();
-                    }
+                    if (event.target == modal) { closeEditModal(); }
                 }
             </script>
         {% endif %}
     </div>
+</body>
+</html>
+"""
+
+MONTH_CALENDAR_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>{{ emp_name }} - {{ year }}年{{ month }}月 出勤月曆表</title>
+    <style>
+        @page {
+            size: A4 landscape;
+            margin: 10mm;
+        }
+        body {
+            font-family: '微軟正黑體', 'PingFang TC', sans-serif;
+            margin: 0;
+            padding: 10px;
+            color: #333;
+        }
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-end;
+            margin-bottom: 12px;
+            border-bottom: 2px solid #333;
+            padding-bottom: 8px;
+        }
+        .header h2 { margin: 0; font-size: 22px; }
+        .header .meta { font-size: 14px; text-align: right; }
+        
+        .no-print-bar {
+            background: #e9ecef;
+            padding: 10px 15px;
+            margin-bottom: 15px;
+            border-radius: 6px;
+            display: flex;
+            gap: 15px;
+            align-items: center;
+        }
+        .btn-print {
+            background: #007bff;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            font-size: 14px;
+            font-weight: bold;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        
+        .calendar-table {
+            width: 100%;
+            border-collapse: collapse;
+            table-layout: fixed;
+        }
+        .calendar-table th {
+            background-color: #f1f3f5;
+            border: 1px solid #999;
+            padding: 8px 4px;
+            font-size: 14px;
+            text-align: center;
+        }
+        .calendar-table td {
+            border: 1px solid #999;
+            height: 90px;
+            vertical-align: top;
+            padding: 4px;
+            font-size: 12px;
+            box-sizing: border-box;
+        }
+        .day-num {
+            font-weight: bold;
+            font-size: 14px;
+            margin-bottom: 4px;
+        }
+        .weekend { background-color: #fcfcfc; }
+        .other-month { background-color: #f8f9fa; }
+        
+        .log-item { margin: 2px 0; line-height: 1.25; }
+        .tag-work { color: #28a745; font-weight: bold; }
+        .tag-off { background: #17a2b8; color: white; padding: 1px 4px; border-radius: 3px; font-weight: bold; display: inline-block; }
+        .tag-leave { background: #fd7e14; color: white; padding: 1px 4px; border-radius: 3px; font-weight: bold; display: inline-block; }
+        .tag-late { color: #dc3545; font-size: 11px; font-weight: bold; }
+        
+        .summary {
+            margin-top: 15px;
+            font-size: 13px;
+            display: flex;
+            gap: 20px;
+        }
+
+        @media print {
+            .no-print-bar { display: none !important; }
+            body { padding: 0; }
+            .calendar-table td { height: 85px; }
+        }
+    </style>
+</head>
+<body>
+
+    <div class="no-print-bar">
+        <button class="btn-print" onclick="window.print()">🖨️ 列印或另存為 PDF</button>
+        <span style="font-size: 13px; color: #555;">提示：在列印視窗中，印表機選擇<b>「另存為 PDF」</b>，版面方向選擇<b>「橫向」</b>即可直接儲存標準 A4 PDF。</span>
+    </div>
+
+    <div class="header">
+        <div>
+            <h2>🛠️ 魯班手機維修 - 員工出勤月曆表</h2>
+            <div style="font-size: 16px; margin-top: 4px;"><b>員工姓名：{{ emp_name }}</b></div>
+        </div>
+        <div class="meta">
+            <b>月份：</b>{{ year }} 年 {{ month }} 月 <br>
+            <b>列印日期：</b>{{ print_date }}
+        </div>
+    </div>
+
+    <table class="calendar-table">
+        <thead>
+            <tr>
+                <th style="color: #dc3545;">週日</th>
+                <th>週一</th>
+                <th>週二</th>
+                <th>週三</th>
+                <th>週四</th>
+                <th>週五</th>
+                <th style="color: #007bff;">週六</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for week in calendar_weeks %}
+            <tr>
+                {% for day in week %}
+                    {% if day.day_num == 0 %}
+                        <td class="other-month"></td>
+                    {% else %}
+                        <td class="{% if loop.first or loop.last %}weekend{% endif %}">
+                            <div class="day-num">{{ day.day_num }}</div>
+                            
+                            {% if day.is_off %}
+                                <div class="log-item"><span class="tag-off">排休</span></div>
+                            {% endif %}
+                            
+                            {% if day.leave_code %}
+                                <div class="log-item"><span class="tag-leave">請假 ({{ day.leave_code }})</span></div>
+                            {% endif %}
+                            
+                            {% if day.clock_in %}
+                                <div class="log-item tag-work">上: {{ day.clock_in }}
+                                    {% if day.is_late %}<span class="tag-late">(遲)</span>{% endif %}
+                                </div>
+                            {% endif %}
+                            
+                            {% if day.clock_out %}
+                                <div class="log-item" style="color: #dc3545; font-weight: bold;">下: {{ day.clock_out }}</div>
+                            {% endif %}
+                        </td>
+                    {% endif %}
+                {% endfor %}
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    <div class="summary">
+        <div><b>本月出勤合計：</b> 實際上班 {{ stats.work_days }} 天</div>
+        <div><b>排休：</b> {{ stats.off_days }} 天</div>
+        <div><b>請假：</b> {{ stats.leave_days }} 天</div>
+        <div><b>遲到次數：</b> <span style="color:#dc3545; font-weight:bold;">{{ stats.late_count }}</span> 次</div>
+        <div style="margin-left: auto;"><b>員工簽名：____________________</b></div>
+    </div>
+
 </body>
 </html>
 """
@@ -581,20 +781,36 @@ def index():
         # 台灣時區時間 (UTC+8)
         now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
 
+        is_late = False
+        note = None
+
+        # 上班時間判斷：12:00:00 以後打卡計為遲到
+        if action == '上班':
+            start_work_time = datetime.time(12, 0, 0)
+            if now.time() > start_work_time:
+                is_late = True
+                diff_sec = (datetime.datetime.combine(now.date(), now.time()) - 
+                            datetime.datetime.combine(now.date(), start_work_time)).total_seconds()
+                diff_min = int(diff_sec // 60)
+                note = f"遲到 {diff_min} 分鐘"
+
         if emp_name and action:
             c.execute(
-                "INSERT INTO records (emp_name, action, leave_code, timestamp, ip_address) VALUES (%s, %s, %s, %s, %s)",
-                (emp_name, action, leave_code, now, ip_address)
+                """INSERT INTO records (emp_name, action, leave_code, timestamp, ip_address, is_late, note) 
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                (emp_name, action, leave_code, now, ip_address, is_late, note)
             )
             conn.commit()
             success = True
             if action == '請假':
                 message = f"✅ 【{emp_name}】請假申請（{leave_code}）已成功送出！"
+            elif is_late:
+                message = f"⚠️ 【{emp_name}】上班打卡成功，但已遲到！時間：{now.strftime('%H:%M:%S')} ({note})"
             else:
                 message = f"✅ 【{emp_name}】{action}打卡成功！時間：{now.strftime('%H:%M:%S')}"
 
-    # 取得員工列表
-    c.execute("SELECT name FROM employees ORDER BY id ASC")
+    # 只選取「在職」員工，離職員工首頁不顯示
+    c.execute("SELECT name FROM employees WHERE is_active = TRUE ORDER BY id ASC")
     employees = c.fetchall()
     c.close()
     conn.close()
@@ -630,7 +846,6 @@ def admin():
     if not logged_in:
         return render_template_string(ADMIN_TEMPLATE, logged_in=False, error=error)
 
-    # 計算月份起始與結束時間
     year, month = map(int, selected_month.split('-'))
     last_day = calendar.monthrange(year, month)[1]
     start_date = datetime.date(year, month, 1)
@@ -641,29 +856,28 @@ def admin():
     conn = get_db_connection()
     c = conn.cursor()
 
-    # 1. 取得員工列表與特休計算
-    c.execute("SELECT name, hire_date FROM employees ORDER BY id ASC")
+    # 1. 取得所有員工 (包含在職與離職)，計算特休
+    c.execute("SELECT name, hire_date, is_active FROM employees ORDER BY id ASC")
     raw_employees = c.fetchall()
     employees = []
     for emp in raw_employees:
         name = emp[0]
         hire_date = emp[1]
+        is_active = emp[2]
         annual_quota = calculate_annual_leave(hire_date)
         
-        # 累計已休特休天數
         c.execute("""
             SELECT COUNT(DISTINCT DATE(timestamp)) 
             FROM records 
             WHERE emp_name = %s AND action = '請假' AND leave_code = '特'
         """, (name,))
         used_annual = c.fetchone()[0] or 0
-        employees.append((name, hire_date, annual_quota, used_annual))
+        employees.append((name, hire_date, annual_quota, used_annual, is_active))
 
     # 2. 月份出勤與排休結算
     monthly_stats = []
     for emp in raw_employees:
         name = emp[0]
-        # 實際上班天數
         c.execute("""
             SELECT COUNT(DISTINCT DATE(timestamp)) 
             FROM records 
@@ -671,7 +885,6 @@ def admin():
         """, (name, start_datetime, end_datetime))
         work_days = c.fetchone()[0] or 0
 
-        # 當月排休天數與日期
         c.execute("""
             SELECT off_date FROM schedules 
             WHERE emp_name = %s AND off_date BETWEEN %s AND %s
@@ -680,7 +893,6 @@ def admin():
         off_days = len(off_records)
         off_dates = {sch[0] for sch in off_records}
 
-        # 當月各假別統計
         c.execute("""
             SELECT leave_code, COUNT(DISTINCT DATE(timestamp)) 
             FROM records 
@@ -689,7 +901,6 @@ def admin():
         """, (name, start_datetime, end_datetime))
         leave_counts = {row[0]: row[1] for row in c.fetchall()}
 
-        # 曠工天數計算 (至今為止未上班、未排休、未請假的日子)
         limit_date = min(today_dt.date(), end_date)
         absent_dates = []
         if limit_date >= start_date:
@@ -726,7 +937,7 @@ def admin():
 
     # 4. 當月打卡明細紀錄
     c.execute("""
-        SELECT id, emp_name, action, leave_code, timestamp, ip_address 
+        SELECT id, emp_name, action, leave_code, timestamp, ip_address, is_late, note 
         FROM records 
         WHERE timestamp BETWEEN %s AND %s 
         ORDER BY timestamp DESC
@@ -760,22 +971,23 @@ def add_employee():
     if emp_name:
         conn = get_db_connection()
         c = conn.cursor()
-        c.execute("INSERT INTO employees (name, hire_date) VALUES (%s, %s)", (emp_name, hire_date or None))
+        c.execute("INSERT INTO employees (name, hire_date, is_active) VALUES (%s, %s, TRUE)", 
+                  (emp_name, hire_date or None))
         conn.commit()
         c.close()
         conn.close()
     return redirect(request.referrer or url_for('admin'))
 
-# 刪除員工
-@app.route('/admin/employee/delete', methods=['POST'])
-def delete_employee():
+# 員工在職狀態切換 (設為離職 / 恢復在職) - 歷史紀錄完整保留
+@app.route('/admin/employee/toggle_status', methods=['POST'])
+def toggle_employee_status():
     if not session.get('admin_logged_in'):
         return redirect(url_for('admin'))
     emp_name = request.form.get('emp_name')
     if emp_name:
         conn = get_db_connection()
         c = conn.cursor()
-        c.execute("DELETE FROM employees WHERE name = %s", (emp_name,))
+        c.execute("UPDATE employees SET is_active = NOT is_active WHERE name = %s", (emp_name,))
         conn.commit()
         c.close()
         conn.close()
@@ -827,7 +1039,7 @@ def delete_record():
         conn.close()
     return redirect(request.referrer or url_for('admin'))
 
-# 修改打卡紀錄 (新增)
+# 修改打卡紀錄 (自動重新評估是否遲到)
 @app.route('/admin/record/edit', methods=['POST'])
 def edit_record():
     if not session.get('admin_logged_in'):
@@ -841,13 +1053,24 @@ def edit_record():
     if record_id and action and timestamp_str:
         try:
             new_timestamp = datetime.datetime.strptime(timestamp_str, "%Y-%m-%dT%H:%M")
+            is_late = False
+            note = None
+            if action == '上班':
+                start_work_time = datetime.time(12, 0, 0)
+                if new_timestamp.time() > start_work_time:
+                    is_late = True
+                    diff_sec = (datetime.datetime.combine(new_timestamp.date(), new_timestamp.time()) - 
+                                datetime.datetime.combine(new_timestamp.date(), start_work_time)).total_seconds()
+                    diff_min = int(diff_sec // 60)
+                    note = f"遲到 {diff_min} 分鐘"
+
             conn = get_db_connection()
             c = conn.cursor()
             c.execute("""
                 UPDATE records 
-                SET action = %s, leave_code = %s, timestamp = %s 
+                SET action = %s, leave_code = %s, timestamp = %s, is_late = %s, note = %s 
                 WHERE id = %s
-            """, (action, leave_code, new_timestamp, record_id))
+            """, (action, leave_code, new_timestamp, is_late, note, record_id))
             conn.commit()
             c.close()
             conn.close()
@@ -855,6 +1078,112 @@ def edit_record():
             print(f"修改紀錄失敗: {e}")
             
     return redirect(request.referrer or url_for('admin'))
+
+# 整月份出勤月曆匯出 / 列印 PDF
+@app.route('/admin/calendar_pdf')
+def export_calendar_pdf():
+    if not session.get('admin_logged_in'):
+        return redirect(url_for('admin'))
+
+    emp_name = request.args.get('emp_name')
+    selected_month = request.args.get('month', datetime.date.today().strftime('%Y-%m'))
+    year, month = map(int, selected_month.split('-'))
+
+    conn = get_db_connection()
+    c = conn.cursor()
+
+    last_day = calendar.monthrange(year, month)[1]
+    start_date = datetime.date(year, month, 1)
+    end_date = datetime.date(year, month, last_day)
+
+    # 1. 抓取當月排休
+    c.execute("SELECT off_date FROM schedules WHERE emp_name = %s AND off_date BETWEEN %s AND %s", 
+              (emp_name, start_date, end_date))
+    off_dates = {row[0] for row in c.fetchall()}
+
+    # 2. 抓取當月打卡記錄
+    c.execute("""
+        SELECT action, leave_code, timestamp, is_late 
+        FROM records 
+        WHERE emp_name = %s AND timestamp BETWEEN %s AND %s 
+        ORDER BY timestamp ASC
+    """, (emp_name, datetime.datetime(year, month, 1, 0, 0, 0), datetime.datetime(year, month, last_day, 23, 59, 59)))
+    raw_records = c.fetchall()
+    c.close()
+    conn.close()
+
+    daily_data = {}
+    late_count = 0
+    for action, leave_code, dt, is_late in raw_records:
+        d = dt.date()
+        if d not in daily_data:
+            daily_data[d] = {'in': None, 'out': None, 'leave': None, 'is_late': False}
+
+        if action == '上班':
+            if not daily_data[d]['in']:
+                daily_data[d]['in'] = dt.strftime('%H:%M')
+                if is_late or dt.time() > datetime.time(12, 0, 0):
+                    daily_data[d]['is_late'] = True
+                    late_count += 1
+        elif action == '下班':
+            daily_data[d]['out'] = dt.strftime('%H:%M')
+        elif action == '請假':
+            daily_data[d]['leave'] = leave_code
+
+    # 3. 建立 7 欄日曆網格 (週日到週六)
+    cal = calendar.Calendar(firstweekday=6)
+    month_days = cal.monthdayscalendar(year, month)
+
+    calendar_weeks = []
+    work_days_count = 0
+    leave_days_count = 0
+
+    for week in month_days:
+        week_data = []
+        for day_num in week:
+            if day_num == 0:
+                week_data.append({'day_num': 0})
+            else:
+                cur_date = datetime.date(year, month, day_num)
+                d_info = daily_data.get(cur_date, {})
+                
+                is_off = cur_date in off_dates
+                clock_in = d_info.get('in')
+                clock_out = d_info.get('out')
+                leave_code = d_info.get('leave')
+                is_late = d_info.get('is_late', False)
+
+                if clock_in:
+                    work_days_count += 1
+                if leave_code:
+                    leave_days_count += 1
+
+                week_data.append({
+                    'day_num': day_num,
+                    'is_off': is_off,
+                    'clock_in': clock_in,
+                    'clock_out': clock_out,
+                    'leave_code': leave_code,
+                    'is_late': is_late
+                })
+        calendar_weeks.append(week_data)
+
+    stats = {
+        'work_days': work_days_count,
+        'off_days': len(off_dates),
+        'leave_days': leave_days_count,
+        'late_count': late_count
+    }
+
+    return render_template_string(
+        MONTH_CALENDAR_TEMPLATE,
+        emp_name=emp_name,
+        year=year,
+        month=month,
+        calendar_weeks=calendar_weeks,
+        stats=stats,
+        print_date=datetime.date.today().strftime('%Y-%m-%d')
+    )
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
