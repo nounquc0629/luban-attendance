@@ -9,10 +9,10 @@ app.secret_key = 'luban_repair_secret_key'
 
 ADMIN_PASSWORD = "luban888"
 
-# 魯班手機維修店面座標與 30 公尺限制
+# 魯班手機維修店面座標與 40 公尺限制
 STORE_LAT = 22.686950
 STORE_LNG = 120.309500
-MAX_DISTANCE_METERS = 30
+MAX_DISTANCE_METERS = 40
 
 def get_db_connection():
     db_url = os.environ.get('DATABASE_URL')
