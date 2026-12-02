@@ -899,6 +899,8 @@ def admin():
     monthly_stats = []
     for emp in raw_employees:
         name = emp[0]
+        is_active = emp[2]
+
         # 實際上班天數
         c.execute("""
             SELECT COUNT(DISTINCT DATE(timestamp)) 
@@ -939,25 +941,31 @@ def admin():
         """, (name, start_datetime, end_datetime))
         leave_counts = {row[0]: row[1] for row in c.fetchall()}
 
-        # 曠工統計
-        limit_date = min(today_dt.date(), end_date)
-        absent_dates = []
-        if limit_date >= start_date:
-            c.execute("""
-                SELECT DISTINCT DATE(timestamp) 
-                FROM records 
-                WHERE emp_name = %s AND timestamp BETWEEN %s AND %s
-            """, (name, start_datetime, datetime.datetime.combine(limit_date, datetime.time.max)))
-            active_dates = {row[0] for row in c.fetchall()}
+        # 若已離職，且這個月完全沒有上班、排休、請假紀錄，就不顯示在報表上
+        if not is_active and work_days == 0 and off_days == 0 and not leave_counts:
+            continue
 
-            current = start_date
-            while current <= limit_date:
-                if current not in off_dates and current not in active_dates:
-                    absent_dates.append(current.strftime('%m-%d'))
-                current += datetime.timedelta(days=1)
+        # 曠工統計 (僅針對「在職」員工計算，已離職員工不再計算曠工)
+        absent_dates = []
+        if is_active:
+            limit_date = min(today_dt.date(), end_date)
+            if limit_date >= start_date:
+                c.execute("""
+                    SELECT DISTINCT DATE(timestamp) 
+                    FROM records 
+                    WHERE emp_name = %s AND timestamp BETWEEN %s AND %s
+                """, (name, start_datetime, datetime.datetime.combine(limit_date, datetime.time.max)))
+                active_dates = {row[0] for row in c.fetchall()}
+
+                current = start_date
+                while current <= limit_date:
+                    if current not in off_dates and current not in active_dates:
+                        absent_dates.append(current.strftime('%m-%d'))
+                    current += datetime.timedelta(days=1)
 
         monthly_stats.append({
             'name': name,
+            'is_active': is_active,
             'work_days': work_days,
             'late_days': late_days,
             'late_dates': late_dates,
